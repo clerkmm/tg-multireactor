@@ -11,16 +11,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Get environment variables
-TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+# Hardcoded Token
+TOKEN = "9267414366:AAGdUHmNW0KFPxn5x4vpPztYPupJ6ma4ELE"
 DEFAULT_REACTIONS = os.environ.get("REACTIONS", "👍,🔥,❤️,🎉,🚀").split(",")
 
 # Regex to parse Telegram message links
-# Matches: https://t.me/channelname/123 or https://t.me/c/1234567890/123
 LINK_REGEX = re.compile(r"https?://t\.me/(?:c/(\d+)|([a-zA-Z0-9_]{5,}))/(\d+)")
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Send a welcome message when the command /start is issued."""
     user = update.effective_user
     welcome_text = (
         f"Hello {user.first_name}!\n\n"
@@ -31,7 +29,6 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(welcome_text, parse_mode="Markdown")
 
 async def react_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /react command with optional custom emojis."""
     args = context.args
     if not args:
         await update.message.reply_text("Usage: `/react <telegram_message_link> [emoji1,emoji2]`", parse_mode="Markdown")
@@ -45,7 +42,6 @@ async def react_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await process_reaction_link(update, link, [e.strip() for e in custom_reactions if e.strip()])
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Detects message links in text messages and triggers reactions automatically."""
     text = update.message.text or update.message.caption
     if not text:
         return
@@ -59,8 +55,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         message_id = int(message_id_str)
 
         if private_chat_id:
-            # Private supergroup/channel ID format in t.me/c/ID/MSG_ID
-            # Telegram internal chat ID for channels/supergroups starts with -100
             chat_id = int(f"-100{private_chat_id}")
         else:
             chat_id = f"@{username}"
