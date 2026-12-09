@@ -2,6 +2,7 @@ import os
 import re
 import logging
 import asyncio
+from aiohttp import web
 from telegram import Update, ReactionTypeEmoji
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
 
@@ -18,28 +19,107 @@ DEFAULT_REACTIONS = os.environ.get("REACTIONS", "👍,🔥,❤️,🎉,🚀").sp
 # Regex to parse Telegram message links
 LINK_REGEX = re.compile(r"https?://t\.me/(?:c/(\d+)|([a-zA-Z0-9_]{5,}))/(\d+)")
 
+async def health_check(request):
+    return web.Response(text="Bot is running!")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info(f"Web server started on port {port}")
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     welcome_text = (
         f"Hello {user.first_name}!\n\n"
+        f"🤖 **Telegram Multi-Reactor Bot**\n\n"
         f"Send me any Telegram message link (e.g. `https://t.me/username/123`), "
-        f"and I will instantly react with multiple emojis simultaneously: `{' '.join(DEFAULT_REACTIONS)}`\n\n"
-        f"You can also use `/react <link> [emoji1,emoji2,...]`"
+        f"and I will react to it!\n\n"
+        f"📌 *Note:* I need to be a member of that group/channel (admin rights are NOT required).\n"
+        f"Default reactions: `{' '.join(DEFAULT_REACTIONS)}`\n\n"
+        f"Commands:\n"
+        f"• `/react <link> [emoji1,emoji2,...]` - React with custom emojis\n"
+        f"• `/help` - Show help guide"
     )
     await update.message.reply_text(welcome_text, parse_mode="Markdown")
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    help_text = (
+        "📖 **How to Use:**\n\n"
+        "1. Add me to your group or channel as a regular member (no admin needed).\n"
+        "2. Copy any message link from that group.\n"
+        "3. Send the link here in our chat (DM).\n"
+        "4. I will verify my membership and instantly apply reactions!\n\n"
+        "Example:\n"
+        "`https://t.me/mygroup/456`\n"
+        "`/react https://t.me/mygroup/456 🔥,❤️,🚀`"
+    )
+    await update.message.reply_text(help_text, parse_mode="Markdown")
+
+async def verify_and_react(bot, chat_id, message_id, emojis, update_msg):
+    try:
+        # Check if bot is member of the chat
+        bot_user = await bot.get_me()
+        member = await bot.get_chat_member(chat_id=chat_id, user_id=bot_user.id)
+        
+        if member.status in ["left", "kicked"]:
+            await update_msg.reply_text(
+                "❌ I am not a member of that group/channel!\n\n"
+                "Please add me to the group first, then send the link again."
+            )
+            return False
+
+        # Apply reactions
+        reaction_objects = [ReactionTypeEmoji(emoji=emoji.strip()) for emoji in emojis if emoji.strip()]
+        await bot.set_message_reaction(
+            chat_id=chat_id,
+            message_id=message_id,
+            reaction=reaction_objects,
+            is_big=False
+        )
+        return True
+    except Exception as e:
+        err_str = str(e)
+        logger.error(f"Error in verify_and_react for {chat_id}/{message_id}: {err_str}")
+        if "chat not found" in err_str.lower() or "not a member" in err_str.lower():
+            await update_msg.reply_text(
+                "❌ I cannot access that chat. Please make sure I am added as a member to the group/channel."
+            )
+        else:
+            await update_msg.reply_text(f"❌ Failed to react: {err_str}")
+        return False
 
 async def react_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args
     if not args:
-        await update.message.reply_text("Usage: `/react <telegram_message_link> [emoji1,emoji2]`", parse_mode="Markdown")
+        await update.message.reply_text(
+            "⚠️ Usage: `/react <telegram_message_link> [emoji1,emoji2,emoji3]`\n"
+            "Example: `/react https://t.me/mygroup/123 🔥,❤️,👍`",
+            parse_mode="Markdown"
+        )
         return
 
     link = args[0]
-    custom_reactions = DEFAULT_REACTIONS
+    emojis = DEFAULT_REACTIONS
     if len(args) > 1:
-        custom_reactions = args[1].split(",")
+        emojis = args[1].split(",")
 
-    await process_reaction_link(update, link, [e.strip() for e in custom_reactions if e.strip()])
+    match = LINK_REGEX.search(link)
+    if not match:
+        await update.message.reply_text("❌ Invalid Telegram message link format.")
+        return
+
+    private_chat_id, username, message_id_str = match.groups()
+    message_id = int(message_id_str)
+    chat_id = int(f"-100{private_chat_id}") if private_chat_id else f"@{username}"
+
+    success = await verify_and_react(context.bot, chat_id, message_id, emojis, update.message)
+    if success:
+        await update.message.reply_text(f"✅ Successfully added {len(emojis)} reactions to the message!")
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text or update.message.caption
@@ -53,65 +133,40 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for match in matches:
         private_chat_id, username, message_id_str = match
         message_id = int(message_id_str)
+        chat_id = int(f"-100{private_chat_id}") if private_chat_id else f"@{username}"
 
-        if private_chat_id:
-            chat_id = int(f"-100{private_chat_id}")
-        else:
-            chat_id = f"@{username}"
+        success = await verify_and_react(context.bot, chat_id, message_id, DEFAULT_REACTIONS, update.message)
+        if success:
+            try:
+                await update.message.react(reaction=ReactionTypeEmoji(emoji="⚡"))
+            except Exception:
+                pass
+            logger.info(f"Successfully reacted to chat {chat_id} message {message_id}")
 
-        try:
-            reactions = [ReactionTypeEmoji(emoji=emoji.strip()) for emoji in DEFAULT_REACTIONS]
-            await context.bot.set_message_reaction(
-                chat_id=chat_id,
-                message_id=message_id,
-                reaction=reactions,
-                is_big=False
-            )
-            logger.info(f"Successfully reacted to chat {chat_id} message {message_id} with {DEFAULT_REACTIONS}")
-            await update.message.react(reaction=ReactionTypeEmoji(emoji="⚡"))
-        except Exception as e:
-            logger.error(f"Failed to react to link: {e}")
-            await update.message.reply_text(f"❌ Failed to react: {e}")
-
-async def process_reaction_link(update: Update, link: str, emojis: list):
-    match = LINK_REGEX.search(link)
-    if not match:
-        await update.message.reply_text("❌ Invalid Telegram message link format.")
-        return
-
-    private_chat_id, username, message_id_str = match.groups()
-    message_id = int(message_id_str)
-
-    if private_chat_id:
-        chat_id = int(f"-100{private_chat_id}")
-    else:
-        chat_id = f"@{username}"
-
-    try:
-        reactions = [ReactionTypeEmoji(emoji=emoji) for emoji in emojis]
-        await update.get_bot().set_message_reaction(
-            chat_id=chat_id,
-            message_id=message_id,
-            reaction=reactions,
-            is_big=False
-        )
-        await update.message.reply_text(f"✅ Successfully added {len(emojis)} reactions!")
-    except Exception as e:
-        logger.error(f"Error setting reactions: {e}")
-        await update.message.reply_text(f"❌ Error: {e}")
-
-def main():
+async def main():
     if not TOKEN:
         raise ValueError("TELEGRAM_BOT_TOKEN environment variable is missing!")
+
+    await start_web_server()
 
     application = Application.builder().token(TOKEN).build()
 
     application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("react", react_command))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     logger.info("Starting Telegram Multi-Reaction Bot...")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    await application.initialize()
+    await application.start()
+    await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+    
+    # Keep running
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await application.stop()
+        await application.shutdown()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
